@@ -55,6 +55,64 @@ import { sottoscriviPush } from "./lib/push";
 // cosi' non si possono prendere piu' numeri di fila in pochi istanti.
 const TOTEM_COOLDOWN_SECONDS = 5;
 
+// --- Stampantina opzionale per il totem (ESC/POS via Web Bluetooth) -----
+// Le stampantine economiche "senza marca" (es. modelli tipo PT-210) quasi
+// mai hanno un firmware proprio: dentro c'e' quasi sempre uno dei pochi
+// moduli BLE-seriali generici in circolazione, ognuno con il suo
+// servizio/caratteristica di scrittura. Non potendo sapere quale modulo
+// monta il pezzo specifico, si prova questa lista in ordine finche' una
+// combinazione si collega: GOOJPRT/MTP (stampantine economiche 58mm),
+// HM-10 (modulo BLE-seriale cinese molto diffuso, usato anche da cloni di
+// stampantine), Nordic UART Service (usato da altri cloni basati su chip
+// Nordic). Se nessuna delle tre funziona con un modello specifico, la
+// connessione fallisce e il totem continua comunque a funzionare con voce
+// e schermo (la stampa e' sempre facoltativa, mai bloccante).
+const STAMPANTE_CANDIDATI = [
+  { service: "000018f0-0000-1000-8000-00805f9b34fb", char: "00002af1-0000-1000-8000-00805f9b34fb" }, // GOOJPRT/MTP
+  { service: "0000ffe0-0000-1000-8000-00805f9b34fb", char: "0000ffe1-0000-1000-8000-00805f9b34fb" }, // HM-10
+  { service: "6e400001-b5a3-f393-e0a9-e50e24dcca9e", char: "6e400002-b5a3-f393-e0a9-e50e24dcca9e" }, // Nordic UART
+];
+
+// Molte stampantine economiche stampano solo caratteri ASCII: i caratteri
+// accentati vengono convertiti nell'equivalente senza accento invece di
+// uscire come simboli indecifrabili.
+function testoStampabile(testo) {
+  return (testo || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^\x20-\x7E]/g, "");
+}
+
+function byteScontrinoTotem(nomeAttivita, nomeReparto, numero) {
+  const righe = [];
+  righe.push([0x1b, 0x40]); // inizializza la stampante
+  righe.push([0x1b, 0x61, 0x01]); // centra il testo
+  if (nomeAttivita) {
+    righe.push(Array.from(testoStampabile(nomeAttivita)).map((c) => c.charCodeAt(0)));
+    righe.push([0x0a]);
+  }
+  if (nomeReparto) {
+    righe.push(Array.from(testoStampabile(nomeReparto)).map((c) => c.charCodeAt(0)));
+    righe.push([0x0a]);
+  }
+  righe.push([0x0a]);
+  righe.push([0x1d, 0x21, 0x33]); // font gigante (triplo larghezza/altezza)
+  righe.push(Array.from(String(numero)).map((c) => c.charCodeAt(0)));
+  righe.push([0x0a]);
+  righe.push([0x1d, 0x21, 0x00]); // torna al font normale
+  righe.push([0x0a, 0x0a, 0x0a, 0x0a]); // margine per strappare lo scontrino
+  return new Uint8Array(righe.flat());
+}
+
+// Molte stampantine economiche accettano un solo blocco piccolo per volta
+// (MTU basso): si scrive a pacchetti invece che tutto insieme.
+async function scriviAStampantina(characteristic, bytes) {
+  const BLOCCO = 20;
+  for (let i = 0; i < bytes.length; i += BLOCCO) {
+    await characteristic.writeValue(bytes.slice(i, i + BLOCCO));
+  }
+}
+
 function Flap({ char }) {
   const [display, setDisplay] = useState(char);
   const [flipped, setFlipped] = useState(false);
@@ -732,6 +790,53 @@ const handleLogout = async () => {
     () => new URLSearchParams(window.location.search).get("totem") === "1"
   );
   const [totemCooldown, setTotemCooldown] = useState(0);
+
+  // Stampantina del totem: facoltativa, non collegata finche' lo staff non
+  // tocca "Collega stampantina". La connessione GATT vive in un ref (non e'
+  // serializzabile in uno state) e non viene mai ripristinata da sola: va
+  // ricollegata ad ogni apertura del totem, come una stampante USB qualsiasi.
+  const printerCharRef = useRef(null);
+  const [printerStatus, setPrinterStatus] = useState(
+    () => (totemMode && !("bluetooth" in navigator) ? "non-supportato" : "disconnessa")
+  );
+  const collegaStampantina = async () => {
+    try {
+      const device = await navigator.bluetooth.requestDevice({
+        acceptAllDevices: true,
+        optionalServices: STAMPANTE_CANDIDATI.map((c) => c.service),
+      });
+      const server = await device.gatt.connect();
+
+      // Si prova ogni modulo noto in ordine: il primo che espone sia il
+      // servizio che la caratteristica di scrittura e' quello giusto per
+      // questo dispositivo. Un fallimento per candidato e' normale (il
+      // dispositivo semplicemente non ha quel servizio) e si passa al
+      // successivo senza interrompere il tentativo.
+      let characteristic = null;
+      for (const candidato of STAMPANTE_CANDIDATI) {
+        try {
+          const service = await server.getPrimaryService(candidato.service);
+          characteristic = await service.getCharacteristic(candidato.char);
+          break;
+        } catch {
+          // Modulo diverso da questo candidato: si prova il prossimo.
+        }
+      }
+      if (!characteristic) {
+        throw new Error("nessuno dei moduli stampante noti e' stato trovato su questo dispositivo");
+      }
+
+      printerCharRef.current = characteristic;
+      setPrinterStatus("connessa");
+      device.addEventListener("gattserverdisconnected", () => {
+        printerCharRef.current = null;
+        setPrinterStatus("disconnessa");
+      });
+    } catch (e) {
+      printerCharRef.current = null;
+      setErrore("Stampantina non collegata: " + e.message);
+    }
+  };
 
   const [myTicket, setMyTicket] = useState(null);
   // Salva il numero preso su questo dispositivo appena viene impostato,
@@ -1532,15 +1637,26 @@ const handleLogout = async () => {
     const n = await prendiNumero();
     if (n == null) return;
     setTotemCooldown(TOTEM_COOLDOWN_SECONDS);
+    const numeroOggi = activeReparto ? n : Math.max(n - baselineOggi, 0);
     try {
       if ("speechSynthesis" in window) {
-        const numeroOggi = activeReparto ? n : Math.max(n - baselineOggi, 0);
         const utterance = new SpeechSynthesisUtterance(`Il tuo numero è ${numeroOggi}`);
         utterance.lang = "it-IT";
         window.speechSynthesis.speak(utterance);
       }
     } catch {
       // best-effort: nessun blocco se la sintesi vocale non e' disponibile
+    }
+    if (printerCharRef.current) {
+      try {
+        await scriviAStampantina(
+          printerCharRef.current,
+          byteScontrinoTotem(activeBusiness?.name, activeReparto?.nome, numeroOggi)
+        );
+      } catch {
+        // best-effort: se la stampa fallisce il totem continua a funzionare
+        // uguale con voce e schermo, la stampantina resta solo un di piu'.
+      }
     }
   };
 
@@ -3064,6 +3180,22 @@ const handleLogout = async () => {
                 <button className="cta ghost" onClick={cambiaReparto}>
                   <LayoutGrid size={15} /> Cambia servizio
                 </button>
+              )}
+              {totemMode && (
+                printerStatus === "non-supportato" ? (
+                  <p className="ticket-msg-sm" style={{ color: "rgba(var(--c-on-light-rgb),0.5)", marginTop: 10 }}>
+                    Stampantina non disponibile su questo browser (serve Chrome su Android o PC, non su iPhone/iPad).
+                  </p>
+                ) : printerStatus === "connessa" ? (
+                  <p className="ticket-msg-sm" style={{ color: "rgba(var(--c-on-light-rgb),0.5)", marginTop: 10 }}>
+                    <Printer size={12} style={{ display: "inline", marginRight: 4, position: "relative", top: -1 }} />
+                    Stampantina collegata
+                  </p>
+                ) : (
+                  <button className="cta ghost" onClick={collegaStampantina} style={{ fontSize: 12.5, padding: "6px 10px" }}>
+                    <Printer size={13} /> Collega stampantina (facoltativo)
+                  </button>
+                )
               )}
             </div>
           ) : (
