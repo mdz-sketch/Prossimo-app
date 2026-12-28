@@ -692,7 +692,7 @@ const handleLogout = async () => {
   // solo per nascondere il pulsante, il vincolo vero e' server-side).
   const puoCrearNuovaAttivita =
     attivitaPossedute.length === 0 || attivitaPossedute.some((b) => (b.piano || "gratis") !== "gratis");
-  const [codiceInvito, setCodiceInvito] = useState("");
+  const [codiceInvito, setCodiceInvito] = useState(() => { const parts = window.location.pathname.split("/").filter(Boolean); return parts[0] === "unisciti" && parts[1] ? parts[1] : ""; });
   const [erroreInvito, setErroreInvito] = useState("");
   const [invitoInCorso, setInvitoInCorso] = useState(false);
   const [attivitaDaInvitare, setAttivitaDaInvitare] = useState(null);
@@ -1292,7 +1292,7 @@ const handleLogout = async () => {
 
   useEffect(() => {
     if (isMyTurn) {
-      setPulse(true);
+      const t0 = setTimeout(() => setPulse(true), 0);
       const t = setTimeout(() => setPulse(false), 1800);
       // In un locale reale il telefono e' spesso in tasca o su un'altra
       // app: il solo effetto visivo (1.8s) passa facilmente inosservato.
@@ -1307,20 +1307,13 @@ const handleLogout = async () => {
           body: "È il tuo turno, vai alla cassa.",
         });
       }
-      return () => clearTimeout(t);
+      return () => { clearTimeout(t0); clearTimeout(t); };
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isMyTurn]);
 
   // Link di invito operatore (/unisciti/<codice>): precompila il campo,
   // l'utente deve comunque essere loggato e confermare per unirsi.
-  useEffect(() => {
-    const pathParts = window.location.pathname.split("/").filter(Boolean);
-    if (pathParts[0] === "unisciti" && pathParts[1]) {
-      setCodiceInvito(pathParts[1]);
-      setView("operatore");
-    }
-  }, []);
 
   // Schermo pubblico (/schermo/<slug>): nessun login, pensato per uno
   // schermo fisso in negozio. Si aggiorna da solo a intervalli, non serve
@@ -1569,7 +1562,8 @@ const handleLogout = async () => {
   };
 
   useEffect(() => {
-    refreshStats(activeBusiness?.id);
+    const id = activeBusiness?.id;
+    if (id) queueMicrotask(() => refreshStats(id));
   }, [activeBusiness?.id]);
 
   // Sottoscrizione realtime: quando "current"/"last_issued" cambiano su
