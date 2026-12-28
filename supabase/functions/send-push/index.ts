@@ -45,6 +45,11 @@
 //   abilitato per-attivita' da businesses.whatsapp_abilitato.
 // SUPABASE_URL e SUPABASE_SERVICE_ROLE_KEY sono gia' disponibili di
 // default in ogni Edge Function Supabase, non serve impostarle a mano.
+// - WEBHOOK_SECRET (obbligatorio): un segreto a scelta, generato da te
+//   (es. `openssl rand -hex 32`). Senza, la function rifiuta ogni
+//   richiesta (fail-closed, vedi sotto) -- il push/SMS smette di
+//   funzionare finche' non e' impostato, invece di restare apribile da
+//   chiunque conosca l'URL.
 //
 // I webhook che chiamano questa function vanno configurati a parte dalla
 // dashboard (Database -> Webhooks): tabelle "businesses" e "reparti",
@@ -53,6 +58,17 @@
 // 20260814010000_trigger_push_via_sql.sql, la migration
 // 20260916000000_push_reparti_e_chiamata_prioritaria.sql aggiunge gia' lo
 // stesso trigger anche su "reparti", nessuna azione extra richiesta.
+//
+// SICUREZZA: questa function viene chiamata via HTTP pubblico (e' l'URL
+// che il Database Webhook di Supabase deve poter raggiungere), quindi
+// chiunque lo conosca potrebbe altrimenti spedire un payload finto come
+// se fosse un vero UPDATE di "businesses"/"reparti" -- push, SMS e
+// WhatsApp veri ai clienti, cancellazione di sottoscrizioni, costo SMS
+// reale. Per ogni webhook configurato in dashboard (Database -> Webhooks
+// -> businesses/reparti -> HTTP Headers) va aggiunto un header
+// "x-webhook-secret" con lo stesso valore di WEBHOOK_SECRET impostato
+// qui sotto come secret della function: senza quell'header che combacia,
+// la richiesta viene rifiutata con 401 prima di leggere il payload.
 
 import webpush from "npm:web-push@3.6.7";
 import { createClient } from "npm:@supabase/supabase-js@2";
@@ -66,6 +82,22 @@ const TWILIO_AUTH_TOKEN = Deno.env.get("TWILIO_AUTH_TOKEN");
 const TWILIO_FROM_NUMBER = Deno.env.get("TWILIO_FROM_NUMBER");
 const META_WHATSAPP_ACCESS_TOKEN = Deno.env.get("META_WHATSAPP_ACCESS_TOKEN");
 const META_WHATSAPP_PHONE_NUMBER_ID = Deno.env.get("META_WHATSAPP_PHONE_NUMBER_ID");
+const WEBHOOK_SECRET = Deno.env.get("WEBHOOK_SECRET");
+
+// Confronto a tempo costante: un normale "===" su stringhe esce prima al
+// primo carattere diverso, e la differenza di tempo (minima, ma misurabile
+// da remoto con abbastanza tentativi) permetterebbe in teoria di indovinare
+// il segreto carattere per carattere. Qui si confronta sempre l'intera
+// lunghezza del segreto atteso, qualunque sia l'header ricevuto.
+function segretoValido(headerRicevuto: string | null) {
+  if (!WEBHOOK_SECRET || !headerRicevuto) return false;
+  if (headerRicevuto.length !== WEBHOOK_SECRET.length) return false;
+  let diff = 0;
+  for (let i = 0; i < WEBHOOK_SECRET.length; i++) {
+    diff |= headerRicevuto.charCodeAt(i) ^ WEBHOOK_SECRET.charCodeAt(i);
+  }
+  return diff === 0;
+}
 
 const supabase = createClient(
   Deno.env.get("SUPABASE_URL")!,
@@ -229,6 +261,17 @@ async function gestisciAggiornamentoReparto(record: Record<string, unknown>) {
 }
 
 Deno.serve(async (req) => {
+  // Solo il Database Webhook di Supabase, configurato con l'header
+  // "x-webhook-secret" (vedi commento in cima al file), puo' chiamare
+  // questa function: altrimenti chiunque conosca l'URL potrebbe fingersi
+  // il webhook e far partire push/SMS/WhatsApp veri o cancellare
+  // sottoscrizioni. Rifiutata PRIMA di leggere il body, cosi' un payload
+  // malformato o enorme da un chiamante non autorizzato non viene nemmeno
+  // parsato.
+  if (!segretoValido(req.headers.get("x-webhook-secret"))) {
+    return new Response("unauthorized", { status: 401 });
+  }
+
   const { record, old_record } = await req.json();
   if (!record || !old_record) return new Response("ok", { status: 200 });
 
