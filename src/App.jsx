@@ -49,6 +49,12 @@ import {
 import { esportaCsv, esportaPdf, apriQrPdf, condividiQrPdf } from "./lib/export";
 import { sottoscriviPush } from "./lib/push";
 
+// Modalita' totem (?totem=1 su /coda/<slug>): un tablet/telefono che resta
+// fisicamente in negozio, usato da clienti diversi uno dopo l'altro. Dopo
+// ogni numero assegnato il pulsante resta disabilitato per questi secondi,
+// cosi' non si possono prendere piu' numeri di fila in pochi istanti.
+const TOTEM_COOLDOWN_SECONDS = 5;
+
 function Flap({ char }) {
   const [display, setDisplay] = useState(char);
   const [flipped, setFlipped] = useState(false);
@@ -718,21 +724,31 @@ const handleLogout = async () => {
     });
   };
 
+  // Modalita' totem: letta una sola volta dall'URL all'avvio, il dispositivo
+  // e' condiviso tra clienti diversi quindi non deve mai ricordare "il mio
+  // numero" tra una persona e l'altra (vedi guardie sotto e nell'effetto
+  // di avvio piu' in basso).
+  const [totemMode] = useState(
+    () => new URLSearchParams(window.location.search).get("totem") === "1"
+  );
+  const [totemCooldown, setTotemCooldown] = useState(0);
+
   const [myTicket, setMyTicket] = useState(null);
   // Salva il numero preso su questo dispositivo appena viene impostato,
   // cosi' un reload lo ritrova (vedi chiaveTicket sopra) invece di doverne
   // prendere un altro. La rimozione e' esplicita in annulla(), non qui:
   // un myTicket che torna a null non deve per forza cancellare il numero
   // salvato (es. cambio di attivita' lato operatore, dove myTicket non
-  // c'entra nulla con il cliente).
+  // c'entra nulla con il cliente). In modalita' totem non si salva mai: il
+  // dispositivo non e' di un cliente in particolare.
   useEffect(() => {
-    if (myTicket === null) return;
+    if (totemMode || myTicket === null) return;
     if (activeReparto?.id) {
       localStorage.setItem(chiaveTicketReparto(activeReparto.id), String(myTicket));
     } else if (activeBusiness?.id) {
       localStorage.setItem(chiaveTicket(activeBusiness.id), String(myTicket));
     }
-  }, [myTicket, activeBusiness?.id, activeReparto?.id]);
+  }, [totemMode, myTicket, activeBusiness?.id, activeReparto?.id]);
   const [pulse, setPulse] = useState(false);
   const [servedToday, setServedToday] = useState(0);
   const [skippedToday, setSkippedToday] = useState(0);
@@ -857,6 +873,22 @@ const handleLogout = async () => {
   // solo a livello di attivita'.
   const currentOggi = activeReparto ? current : Math.max(current - baselineOggi, 0);
   const myTicketOggi = myTicket === null ? null : activeReparto ? myTicket : Math.max(myTicket - baselineOggi, 0);
+
+  // Modalita' totem: conto alla rovescia durante il quale il pulsante resta
+  // disabilitato, cosi' lo stesso dispositivo non puo' far prendere piu'
+  // numeri di fila in pochi istanti. Allo zero il totem torna pronto per il
+  // prossimo cliente (il numero non e' mai stato salvato in localStorage).
+  useEffect(() => {
+    if (!totemMode || totemCooldown <= 0) return;
+    const t = setTimeout(() => {
+      setTotemCooldown((s) => {
+        const next = s - 1;
+        if (next <= 0) setMyTicket(null);
+        return next;
+      });
+    }, 1000);
+    return () => clearTimeout(t);
+  }, [totemMode, totemCooldown]);
 
   // Avviso coda lunga: attivo se la coda o l'attesa stimata per l'ultimo
   // arrivato superano le soglie impostate dal titolare (opzionali).
@@ -1303,6 +1335,10 @@ const handleLogout = async () => {
   useEffect(() => {
     const pathParts = window.location.pathname.split("/").filter(Boolean);
     const slugFromUrl = pathParts[0] === "coda" ? pathParts[1] : null;
+    // Ricalcolato qui (invece di leggere lo stato totemMode del componente)
+    // per non dover aggiungerlo alle dipendenze di questo effetto, che deve
+    // girare una sola volta all'avvio.
+    const totemFromUrl = new URLSearchParams(window.location.search).get("totem") === "1";
 
     if (slugFromUrl) {
       supabase
@@ -1322,6 +1358,11 @@ const handleLogout = async () => {
           // questo dispositivo, come per il flusso senza reparti sotto.
           const reparti = await repartiDiAttivita(data.id).catch(() => []);
           setRepartiBusiness(reparti);
+          // Il totem e' un dispositivo condiviso tra clienti diversi: riparte
+          // sempre da zero, senza ripristinare un reparto/numero salvato da
+          // una visita precedente ne' prendere un numero da solo al
+          // caricamento (si aspetta il tocco del cliente di turno).
+          if (totemFromUrl) return;
           if (reparti.length > 0) {
             const repartoSalvatoId = localStorage.getItem(chiaveRepartoAttivo(data.id));
             const repartoSalvato = reparti.find((r) => r.id === repartoSalvatoId);
@@ -1470,13 +1511,36 @@ const handleLogout = async () => {
         const n = await prendiNumeroReparto(activeReparto.id);
         setMyTicket(n);
         setActiveReparto((r) => (r ? { ...r, last_issued: n } : r));
+        return n;
       } else {
         const n = await prendiNumeroSupabase(activeBusiness.id);
         setMyTicket(n);
         setActiveBusiness((b) => ({ ...b, last_issued: n }));
+        return n;
       }
     } catch (e) {
       setErrore(e.message);
+    }
+  };
+
+  // Variante per la modalita' totem: oltre a prendere il numero, lo legge
+  // ad alta voce (best-effort) e avvia il conto alla rovescia che tiene il
+  // pulsante disabilitato (vedi l'effetto sopra), cosi' lo stesso
+  // dispositivo condiviso non puo' far prendere piu' numeri di fila in
+  // pochi istanti.
+  const prendiNumeroTotem = async () => {
+    const n = await prendiNumero();
+    if (n == null) return;
+    setTotemCooldown(TOTEM_COOLDOWN_SECONDS);
+    try {
+      if ("speechSynthesis" in window) {
+        const numeroOggi = activeReparto ? n : Math.max(n - baselineOggi, 0);
+        const utterance = new SpeechSynthesisUtterance(`Il tuo numero è ${numeroOggi}`);
+        utterance.lang = "it-IT";
+        window.speechSynthesis.speak(utterance);
+      }
+    } catch {
+      // best-effort: nessun blocco se la sintesi vocale non e' disponibile
     }
   };
 
@@ -2893,6 +2957,20 @@ const handleLogout = async () => {
                 ))}
               </div>
             </div>
+          ) : totemMode && myTicket !== null ? (
+            <div className="ticket" style={{ textAlign: "center" }}>
+              <div className="eyebrow">{activeBusiness.name} — {activeReparto ? activeReparto.nome : "Cassa"}</div>
+              <div style={{ marginTop: 14 }}>
+                <div className="status-label" style={{ marginBottom: 6 }}>Il tuo numero</div>
+                <FlapNumber value={myTicketOggi} size="lg" />
+              </div>
+              <p className="ticket-msg" style={{ color: "rgba(var(--c-on-light-rgb),0.65)", marginTop: 14 }}>
+                Tienilo a mente: verrai chiamato quando arriva il tuo turno.
+              </p>
+              <button className="cta ghost" disabled style={{ marginTop: 14, opacity: 0.6 }}>
+                {totemCooldown > 0 ? `Un momento, prossimo numero tra ${totemCooldown}s` : "Un momento..."}
+              </button>
+            </div>
           ) : myTicket === null && prenotazione ? (
             <div className="ticket" style={{ textAlign: "center" }}>
               <div className="eyebrow">{activeBusiness.name} — Cassa</div>
@@ -2974,7 +3052,7 @@ const handleLogout = async () => {
               <p className="ticket-msg" style={{ color: "rgba(var(--c-on-light-rgb),0.65)", marginTop: 10 }}>
                 Tocca il pulsante per prendere il tuo numero.
               </p>
-              <button className="cta primary" onClick={prendiNumero}>
+              <button className="cta primary" onClick={totemMode ? prendiNumeroTotem : prendiNumero}>
                 Prendi il tuo numero <ArrowRight size={16} />
               </button>
               {!activeReparto && activeBusiness.prenotazioni_abilitato && pianoConsentePro && (
@@ -3257,6 +3335,14 @@ const handleLogout = async () => {
                     </button>
                     <button className="cta ghost" style={{ fontSize: 12.5, padding: "6px 10px" }} onClick={() => apriQrPdf(activeBusiness)}>
                       <Printer size={13} /> Stampa QR
+                    </button>
+                    <button
+                      className="cta ghost"
+                      style={{ fontSize: 12.5, padding: "6px 10px" }}
+                      onClick={() => window.open(`${window.location.origin}/coda/${activeBusiness.slug}?totem=1`, "_blank")}
+                      title="Apri su un tablet/telefono da lasciare in negozio: chi non ha lo smartphone prende il numero toccando lo schermo"
+                    >
+                      <Monitor size={13} /> Modalità totem
                     </button>
                   </div>
                 </div>
