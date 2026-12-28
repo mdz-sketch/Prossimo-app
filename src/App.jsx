@@ -56,14 +56,22 @@ import { sottoscriviPush } from "./lib/push";
 const TOTEM_COOLDOWN_SECONDS = 5;
 
 // --- Stampantina opzionale per il totem (ESC/POS via Web Bluetooth) -----
-// UUID piu' diffusi tra le stampantine economiche 58mm USB+Bluetooth in
-// vendita (moduli stile GOOJPRT/MTP): non e' uno standard garantito per
-// ogni modello, ma e' il piu' comune tra quelle economiche con supporto
-// BLE. Se il modello usa altri UUID la connessione fallisce e il totem
-// continua comunque a funzionare con voce e schermo (la stampa e' sempre
-// facoltativa, mai bloccante).
-const STAMPANTE_SERVICE_UUID = "000018f0-0000-1000-8000-00805f9b34fb";
-const STAMPANTE_CHAR_UUID = "00002af1-0000-1000-8000-00805f9b34fb";
+// Le stampantine economiche "senza marca" (es. modelli tipo PT-210) quasi
+// mai hanno un firmware proprio: dentro c'e' quasi sempre uno dei pochi
+// moduli BLE-seriali generici in circolazione, ognuno con il suo
+// servizio/caratteristica di scrittura. Non potendo sapere quale modulo
+// monta il pezzo specifico, si prova questa lista in ordine finche' una
+// combinazione si collega: GOOJPRT/MTP (stampantine economiche 58mm),
+// HM-10 (modulo BLE-seriale cinese molto diffuso, usato anche da cloni di
+// stampantine), Nordic UART Service (usato da altri cloni basati su chip
+// Nordic). Se nessuna delle tre funziona con un modello specifico, la
+// connessione fallisce e il totem continua comunque a funzionare con voce
+// e schermo (la stampa e' sempre facoltativa, mai bloccante).
+const STAMPANTE_CANDIDATI = [
+  { service: "000018f0-0000-1000-8000-00805f9b34fb", char: "00002af1-0000-1000-8000-00805f9b34fb" }, // GOOJPRT/MTP
+  { service: "0000ffe0-0000-1000-8000-00805f9b34fb", char: "0000ffe1-0000-1000-8000-00805f9b34fb" }, // HM-10
+  { service: "6e400001-b5a3-f393-e0a9-e50e24dcca9e", char: "6e400002-b5a3-f393-e0a9-e50e24dcca9e" }, // Nordic UART
+];
 
 // Molte stampantine economiche stampano solo caratteri ASCII: i caratteri
 // accentati vengono convertiti nell'equivalente senza accento invece di
@@ -795,11 +803,29 @@ const handleLogout = async () => {
     try {
       const device = await navigator.bluetooth.requestDevice({
         acceptAllDevices: true,
-        optionalServices: [STAMPANTE_SERVICE_UUID],
+        optionalServices: STAMPANTE_CANDIDATI.map((c) => c.service),
       });
       const server = await device.gatt.connect();
-      const service = await server.getPrimaryService(STAMPANTE_SERVICE_UUID);
-      const characteristic = await service.getCharacteristic(STAMPANTE_CHAR_UUID);
+
+      // Si prova ogni modulo noto in ordine: il primo che espone sia il
+      // servizio che la caratteristica di scrittura e' quello giusto per
+      // questo dispositivo. Un fallimento per candidato e' normale (il
+      // dispositivo semplicemente non ha quel servizio) e si passa al
+      // successivo senza interrompere il tentativo.
+      let characteristic = null;
+      for (const candidato of STAMPANTE_CANDIDATI) {
+        try {
+          const service = await server.getPrimaryService(candidato.service);
+          characteristic = await service.getCharacteristic(candidato.char);
+          break;
+        } catch {
+          // Modulo diverso da questo candidato: si prova il prossimo.
+        }
+      }
+      if (!characteristic) {
+        throw new Error("nessuno dei moduli stampante noti e' stato trovato su questo dispositivo");
+      }
+
       printerCharRef.current = characteristic;
       setPrinterStatus("connessa");
       device.addEventListener("gattserverdisconnected", () => {
